@@ -204,7 +204,9 @@ def _stimulus_overrides(task_id: str) -> list[str]:
 
 
 def render_testbench(task_id: str, interface: str, reference_source: str,
-                     *, cycles: int = 2048) -> str:
+                     *, cycles: int = 2048, exhaustive_input_bits: int = 12) -> str:
+    if not 0 <= exhaustive_input_bits <= 16:
+        raise ValueError("exhaustive_input_bits must be between 0 and 16")
     ports = parse_ports(interface)
     inputs = [port for port in ports if port["direction"] == "input"]
     outputs = [port for port in ports if port["direction"] == "output"]
@@ -243,7 +245,7 @@ def render_testbench(task_id: str, interface: str, reference_source: str,
                 widths.append(abs(int(bounds[1]) - int(bounds[2])) + 1)
             else:
                 break
-        if len(widths) == len(inputs) and 0 < sum(widths) <= 12:
+        if len(widths) == len(inputs) and 0 < sum(widths) <= exhaustive_input_bits:
             input_vector = ", ".join(port["name"] for port in inputs)
             exhaustive = f"""
     // Exhaust every small input vector before varied transition/random checks.

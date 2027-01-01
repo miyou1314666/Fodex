@@ -112,6 +112,7 @@ Remove-Item Env:LLM_API_KEY
 | Vivado 开发验证 | [scripts/vivado_verify.py](scripts/vivado_verify.py)，使用方法见 [examples/README.md](examples/README.md)。 |
 | 软件回归 | `python -B -m unittest discover -s tests -t . -v` |
 | 模块依赖检查 | `python -B scripts/check_boundaries.py` |
+| 独立测试台 mutation audit | [Mutation adequacy](docs/mutation-adequacy.md) |
 | Coding Agent Skill 同步检查 | `python -B .agents/skills/rtl-development-workflow/scripts/check_skill_sync.py` |
 | 动态预算算法 | [docs/模型调用资源分配算法.md](docs/模型调用资源分配算法.md) |
 | 成员开发记录 | [docs/report-materials/](docs/report-materials/) |
