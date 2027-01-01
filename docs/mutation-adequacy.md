@@ -1,0 +1,82 @@
+# Local mutation adequacy audit
+
+Fodex already validates specifications with an independent differential judge in
+`ablation_judge`. A passing reference does not establish that a testbench can
+reject incorrect candidates. This optional developer diagnostic measures the
+ability of the same frozen bench to reject reviewed functional mutants.
+
+The audit is not a new official competition judge. It does not invoke the LLM,
+change model ranking, alter the default ablation stimulus, or touch the frozen
+competition branch. The existing Vivado flow owns tool execution; the diagnostic
+only freezes inputs, interprets evidence, and summarizes outcomes.
+
+## Run with Vivado
+
+From the repository root, with a valid Vivado 2026.1 installation and target part:
+
+```bash
+python -B -m scripts.mutation_audit \
+  --interface tests/fixtures/mutation_audit/interface.txt \
+  --reference tests/fixtures/mutation_audit/reference.sv \
+  --mutant tests/fixtures/mutation_audit/wrap.sv \
+  --mutant tests/fixtures/mutation_audit/positive_limit.sv \
+  --mutant tests/fixtures/mutation_audit/negative_limit.sv \
+  --task-id signed_adder --exhaustive-input-bits 16 \
+  --vivado-root /path/to/Vivado/2026.1 --part xczu3eg-sbva484-1-e \
+  --output /tmp/fodex-mutation-run --require-all-killed
+```
+
+Use a fresh output location outside the repository. Pass only trusted fixtures.
+For a new task, supply the design interface with explicit ANSI ports, a verified
+`ReferenceModule`, and reviewed faulty `TopModule` variants. The script copies
+all HDL inputs before executing the reference or any mutant, reuses one bench,
+and records source hashes and each flow's result file. Default exhaustive budget
+is unchanged (12 bits); opt in to at most 16 bits for small combinational blocks.
+A sequential task still uses the original clocked stimulus. Do not use this
+as a substitute for protocol-specific functional coverage or formal equivalence.
+
+## Evidence policy
+
+- **Killed:** native preflight/compile/elaboration pass, then a completed
+  differential failure with an output mismatch and no pass marker.
+- **Survived:** simulation passes with the expected marker, regardless of
+  synthesis outcome. This may indicate a coverage hole or an equivalent mutant.
+- **Inconclusive:** missing or mismatched hashes/version/part, license or tool
+  failure, timeout, compilation error, or ambiguous simulation failure. These
+  are not functional kills. If any result is inconclusive, score is null.
+- The reference must pass behavioral simulation before mutants are run. The
+  evidence is a functional diagnostic, not synthesis or timing sign-off.
+
+For a complete run, mutation score is killed / (killed + survived). Review mutant
+non-equivalence independently; a high score is not proof of general correctness.
+`--require-all-killed` returns nonzero if a mutant survives; otherwise exit code
+zero only means the audit completed, not that every mutant was killed.
+
+## Checks
+
+```bash
+python -B -m unittest tests.unit.test_ablation_judge tests.unit.test_mutation_audit -v
+python -B -m unittest tests.integration.test_mutation_audit_sim -v
+python -B scripts/check_boundaries.py
+```
+
+The integration suite optionally checks the exact generated bench in Icarus
+Verilog (requires `iverilog` and `vvp` on PATH). Native Vivado audit is opt-in via
+`FODEX_TEST_VIVADO_ROOT`, using the existing part and timeout test environment
+variables. Icarus checks HDL behavior only; they do not supply Vivado results,
+competition scores, or evidence of native AMD GPU execution.
+
+One local Icarus Verilog 12.0 run compiled all four designs and produced these
+observations with the same bench (65,536 exhaustive vectors, 2,048 pseudorandom
+vectors and two initial vectors):
+
+| Candidate | Checks | Mismatches | Outcome |
+| --- | ---: | ---: | --- |
+| Golden reference | 67,586 | 0 | Pass |
+| Wrap-around mutant | 67,586 | 16,871 | Rejected |
+| Positive limit mutant | 67,586 | 8,354 | Rejected |
+| Negative limit mutant | 67,586 | 8,517 | Rejected |
+
+The random-stream implementation can vary by simulator; only the exhaustive
+subset has fixed stimulus coverage across tools. Native Vivado integration was
+not executed in this environment.
