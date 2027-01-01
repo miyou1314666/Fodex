@@ -78,5 +78,34 @@ vectors and two initial vectors):
 | Negative limit mutant | 67,586 | 8,517 | Rejected |
 
 The random-stream implementation can vary by simulator; only the exhaustive
-subset has fixed stimulus coverage across tools. Native Vivado integration was
-not executed in this environment.
+subset has fixed stimulus coverage across tools.
+
+## Native Vivado confirmation
+
+A second run used Vivado 2026.1 on Windows, target `xczu3eg-sbva484-1-e`,
+with the same 16-bit exhaustive setting.
+
+| Candidate | Checks | Mismatches | Functional verdict |
+| --- | ---: | ---: | --- |
+| Golden reference | 67,586 | 0 | Pass |
+| Wrap-around mutant | 67,586 | 16,909 | Killed |
+| Positive limit mutant | 67,586 | 8,389 | Killed |
+| Negative limit mutant | 67,586 | 8,520 | Killed |
+
+The actual mutation audit completed with exit code 0, 3 killed, 0 survived,
+0 inconclusive, mutation score 1.0. All four designs passed preflight, compile,
+and elaboration. The golden simulation passed. Its synthesis engine completed,
+but the following artifact/report generation exceeded the 120-second stage
+budget; no complete synthesis, implementation, timing or bitstream sign-off
+is claimed. The mutation criterion is behavioral, so this does not turn the
+golden functional result into a failure.
+
+Native testbench SHA-256:
+`26030822d2f7f2f403e943b95e696d07485e9008976972871b9702298cc0568d`.
+
+The 23 focused unit tests passed; the Icarus integration test passed.
+A broader Python unit run completed 1,250 tests with one failure
+(`test_sigterm_during_model_request_exits_with_trace`), reproduced independently
+on the unchanged development baseline in the same environment. The full
+integration discovery was interrupted after pre-existing supervisor failures;
+there is no claim that the full suite passes.
