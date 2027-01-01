@@ -20,13 +20,16 @@ class MutationAuditTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.log = self.root / "simulation.log"
         self.log.write_text("FODEX_CHECK task=adder cycle=1 dut=80 ref=7f\n"
-                            "Mismatches: 1\nFATAL: differential mismatch\n")
+                            "Mismatches: 1\nChecks: 32\nFATAL: differential mismatch\n")
 
     def report(self, *, rtl="r", tb="t", outcome="killed"):
         stages = [{"name": name, "success": True}
                   for name in ("preflight", "compile", "elaborate")]
+        log = self.root / "gold-sim.log" if outcome == "survived" else self.log
+        if outcome == "survived":
+            log.write_text("Mismatches: 0\nChecks: 32\nFODEX_TB_PASS\n")
         simulate = {"name": "simulate", "success": outcome == "survived",
-                    "marker_found": outcome == "survived", "log": str(self.log),
+                    "marker_found": outcome == "survived", "log": str(log),
                     "timed_out": False, "returncode": 0 if outcome == "survived" else 1}
         stages.append(simulate)
         return {"status": "passed" if outcome == "survived" else "failed",
@@ -42,6 +45,39 @@ class MutationAuditTests(unittest.TestCase):
         self.assertEqual(self.verdict(self.report(outcome="survived")), "survived")
         self.log.write_text("FATAL: tool crash\n")
         self.assertEqual(self.verdict(self.report()), "inconclusive")
+
+    def test_partial_or_conflicting_summary_is_inconclusive(self):
+        original = self.log.read_text()
+        for content in (
+            original.replace("Checks: 32", "Checks: 0"),
+            original.replace("Checks: 32", "Checks: 1\nChecks: 32"),
+            original.replace("Checks: 32", "Checks: 3"),
+            original.replace("Mismatches: 1", "Mismatches: 33"),
+            original + "FODEX_TB_PASS\n",
+        ):
+            with self.subTest(content=content):
+                self.log.write_text(content)
+                self.assertEqual(classify(self.report(), rtl_hash="r", tb_hash="t",
+                                          version="2026.1", part="part", expected_checks=32),
+                                 "inconclusive")
+
+    def test_synthesis_license_failure_does_not_erase_simulation_pass(self):
+        report = self.report(outcome="survived")
+        report["status"] = "failed"
+        report["stages"].append({"name": "synthesize", "success": False,
+                                  "log": str(self.root / "license.log")})
+        (self.root / "license.log").write_text("ERROR: License checkout failed")
+        self.assertEqual(self.verdict(report), "survived")
+
+    def test_duplicate_source_rejected_before_running_tools(self):
+        dupe = self.root / "copied_wrap.sv"
+        dupe.write_bytes((FIXTURES / "wrap.sv").read_bytes())
+        with patch("scripts.mutation_audit.run_flow") as flow:
+            with self.assertRaisesRegex(ValueError, "Duplicate mutant source"):
+                audit(interface=FIXTURES / "interface.txt", reference=FIXTURES / "reference.sv",
+                      mutants=[FIXTURES / "wrap.sv", dupe], output=self.root / "out",
+                      task_id="adder", vivado_root=self.root, part="part", version="2026.1")
+            flow.assert_not_called()
 
     def test_timeout_and_compile_failure_are_not_kills(self):
         report = self.report()
@@ -104,6 +140,8 @@ class MutationAuditTests(unittest.TestCase):
         self.assertEqual(calls, 3)
         self.assertEqual(result["counts"], {"killed": 1, "survived": 1, "inconclusive": 0})
         self.assertEqual(result["mutation_score"], 0.5)
+        self.assertEqual(result["gold"]["checks"], 32)
+        self.assertEqual(result["mutants"][0]["mismatches"], 1)
 
     def test_inconclusive_audit_does_not_inflate_score(self):
         result, calls = self.run_audit(["survived", "killed", "inconclusive"])

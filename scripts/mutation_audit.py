@@ -18,9 +18,31 @@ from scripts.ablation_judge import (
 )
 
 
+def simulation_evidence(report: dict) -> tuple[int, int, str] | None:
+    """Read exactly one completed check summary from the simulation log."""
+    stages = report.get("stages", [])
+    simulations = [stage for stage in stages
+                   if isinstance(stage, dict) and stage.get("name") == "simulate"]
+    if len(simulations) != 1:
+        return None
+    try:
+        log = Path(simulations[0]["log"]).read_text(encoding="utf-8", errors="replace")
+    except (KeyError, OSError, TypeError):
+        return None
+
+    checks = re.findall(r"^Checks:[ \t]*([0-9]+)[ \t]*$", log, re.MULTILINE)
+    mismatches = re.findall(r"^Mismatches:[ \t]*([0-9]+)[ \t]*$", log, re.MULTILINE)
+    if len(checks) != 1 or len(mismatches) != 1:
+        return None
+    check_count, mismatch_count = int(checks[0]), int(mismatches[0])
+    if check_count <= 0 or not 0 <= mismatch_count <= check_count:
+        return None
+    return check_count, mismatch_count, log
+
+
 def classify(report: dict, *, rtl_hash: str, tb_hash: str,
-             version: str, part: str) -> str:
-    """Treat only a completed, hash-bound functional mismatch as a kill."""
+             version: str, part: str, expected_checks: int | None = None) -> str:
+    """Treat only a complete, hash-bound functional mismatch as a kill."""
     inputs = [(item.get("role"), item.get("sha256"))
               for item in report.get("inputs", []) if isinstance(item, dict)]
     if (report.get("status") not in {"passed", "passed_with_drc_findings", "failed"}
@@ -29,10 +51,8 @@ def classify(report: dict, *, rtl_hash: str, tb_hash: str,
             or ("tb", tb_hash) not in inputs):
         return "inconclusive"
 
-    level, exclusion = level_from_report(report)
-    if exclusion is not None:
-        return "inconclusive"
-    stages = {stage["name"]: stage for stage in report.get("stages", [])}
+    stages = {stage["name"]: stage for stage in report.get("stages", [])
+              if isinstance(stage, dict) and "name" in stage}
     if not all(stages.get(name, {}).get("success") is True
                for name in ("preflight", "compile", "elaborate")):
         return "inconclusive"
@@ -40,19 +60,25 @@ def classify(report: dict, *, rtl_hash: str, tb_hash: str,
     simulation = stages.get("simulate", {})
     if simulation.get("timed_out") or simulation.get("cleanup_error"):
         return "inconclusive"
-    if simulation.get("success") is True and simulation.get("marker_found") is True:
-        # Synthesis outcome is deliberately separate from mutation adequacy.
+    evidence = simulation_evidence(report)
+    if evidence is None:
+        return "inconclusive"
+    checks, mismatches, log = evidence
+    if expected_checks is not None and checks != expected_checks:
+        return "inconclusive"
+
+    passed = PASS_MARKER in (line.strip() for line in log.splitlines())
+    if (simulation.get("success") is True and simulation.get("marker_found") is True
+            and simulation.get("returncode") == 0 and passed and mismatches == 0):
+        # A later synthesis failure cannot invalidate completed behavioral evidence.
         return "survived"
-    if level != "L1" or simulation.get("success") is not False:
+
+    level, exclusion = level_from_report(report)
+    if exclusion is not None or level != "L1" or simulation.get("success") is not False:
         return "inconclusive"
-    try:
-        log = Path(simulation["log"]).read_text(encoding="utf-8", errors="replace")
-    except (KeyError, OSError):
-        return "inconclusive"
-    if (re.search(r"^FODEX_CHECK task=", log, re.MULTILINE)
-            and re.search(r"^Mismatches:\s*[1-9][0-9]*\s*$", log, re.MULTILINE)
-            and "differential mismatch" in log
-            and PASS_MARKER not in log.splitlines()):
+    if (mismatches > 0 and not passed and not simulation.get("marker_found")
+            and re.search(r"^FODEX_CHECK task=", log, re.MULTILINE)
+            and "differential mismatch" in log):
         return "killed"
     return "inconclusive"
 
@@ -63,7 +89,7 @@ def audit(*, interface: Path, reference: Path, mutants: list[Path],
     """Freeze inputs once, validate gold, then run every mutant on the same bench."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
         raise ValueError("task_id must contain only letters, digits, '_' or '-'")
-    if not mutants or len({path.stem for path in mutants}) != len(mutants):
+    if not mutants or len({path.stem.casefold() for path in mutants}) != len(mutants):
         raise ValueError("Provide one or more mutants with unique file stems")
     if not 0 < timeout <= 3600:
         raise ValueError("timeout must be positive and at most 3600 seconds")
@@ -71,6 +97,8 @@ def audit(*, interface: Path, reference: Path, mutants: list[Path],
     interface_text = interface.read_text(encoding="utf-8")
     reference_text = reference.read_text(encoding="utf-8")
     sources = [(path.stem, path.read_bytes()) for path in mutants]
+    if len({source for _, source in sources}) != len(sources):
+        raise ValueError("Duplicate mutant source would bias the mutation score")
     testbench_text = render_testbench(
         task_id, interface_text, reference_text,
         exhaustive_input_bits=exhaustive_input_bits)
@@ -100,7 +128,8 @@ def audit(*, interface: Path, reference: Path, mutants: list[Path],
         frozen_mutants.append(path)
     tb_hash = sha256_file(bench)
 
-    def evaluate(path: Path, name: str) -> tuple[dict, str]:
+    def evaluate(path: Path, name: str,
+                 expected_checks: int | None = None) -> tuple[dict, str]:
         rtl_hash = sha256_file(path)
         report = run_flow(
             rtl=[path], testbench=[bench], top="TopModule", tb_top=TB_TOP,
@@ -108,8 +137,11 @@ def audit(*, interface: Path, reference: Path, mutants: list[Path],
             total_timeout=min(timeout * 5, 3600), pass_marker=PASS_MARKER,
             required_version=version, scratch=output / "runs" / name)
         result = classify(report, rtl_hash=rtl_hash, tb_hash=tb_hash,
-                          version=version, part=part)
+                          version=version, part=part, expected_checks=expected_checks)
+        evidence = simulation_evidence(report)
         return {"name": name, "rtl_sha256": rtl_hash, "status": result,
+                "checks": evidence[0] if evidence else None,
+                "mismatches": evidence[1] if evidence else None,
                 "result_file": report.get("result_file")}, result
 
     result = {"schema_version": 1, "task_id": task_id, "part": part,
@@ -129,7 +161,7 @@ def audit(*, interface: Path, reference: Path, mutants: list[Path],
         return result
 
     for index, path in enumerate(frozen_mutants):
-        row, _ = evaluate(path, f"mutant-{index:03d}")
+        row, _ = evaluate(path, f"mutant-{index:03d}", result["gold"]["checks"])
         row["name"] = path.stem
         result["mutants"].append(row)
         result["status"] = "partial"
